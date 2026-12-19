@@ -132,7 +132,7 @@ function ComparePage() {
   useEffect(() => {
     selected.forEach((entry, idx) => {
       if (entry.fundamentals !== 'loading' || !entry.inv.ticker) return;
-      fetch(`/api/stock-analysis?ticker=${encodeURIComponent(entry.inv.ticker)}`)
+      fetch(`/api/stock-analysis?ticker=${encodeURIComponent(entry.inv.ticker)}&assetType=${encodeURIComponent(entry.inv.asset_type)}&name=${encodeURIComponent(entry.inv.asset_name)}`)
         .then((r) => r.json())
         .then((json: StockFundamentals & { error?: string }) => {
           if (json.error) throw new Error(json.error);

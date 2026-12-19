@@ -97,6 +97,7 @@ export default function StockAnalysisDrawer({ investment, onClose }: Props) {
   const [data, setData]           = useState<StockFundamentals | null>(null);
   const [loadingData, setLoadingData] = useState(false);
   const [errorData, setErrorData] = useState<string | null>(null);
+  const [retryKey, setRetryKey]   = useState(0);
 
   const [history, setHistory]         = useState<PricePoint[]>([]);
   const [loadingChart, setLoadingChart] = useState(false);
@@ -115,7 +116,7 @@ export default function StockAnalysisDrawer({ investment, onClose }: Props) {
     setLoadingData(true);
     setErrorData(null);
     setData(null);
-    fetch(`/api/stock-analysis?ticker=${encodeURIComponent(investment.ticker)}`)
+    fetch(`/api/stock-analysis?ticker=${encodeURIComponent(investment.ticker)}&assetType=${encodeURIComponent(investment.asset_type)}&name=${encodeURIComponent(investment.asset_name)}`)
       .then((r) => r.json())
       .then((json) => {
         if (json.error) throw new Error(json.error);
@@ -123,7 +124,7 @@ export default function StockAnalysisDrawer({ investment, onClose }: Props) {
       })
       .catch((e) => setErrorData(e instanceof Error ? e.message : String(e)))
       .finally(() => setLoadingData(false));
-  }, [investment, supportsLiveData]);
+  }, [investment, supportsLiveData, retryKey]);
 
   // Fetch price history when investment or range changes
   useEffect(() => {
@@ -338,10 +339,23 @@ export default function StockAnalysisDrawer({ investment, onClose }: Props) {
           ) : errorData ? (
             <div className="rounded-lg border border-amber-800/40 bg-amber-950/20 p-4 text-xs text-amber-300/90 flex items-start gap-2">
               <AlertTriangle className="h-3.5 w-3.5 flex-shrink-0 mt-0.5" />
-              <span>Couldn&apos;t load live fundamentals: {errorData}</span>
+              <span className="flex-1">Couldn&apos;t load live fundamentals: {errorData}</span>
+              <button
+                type="button"
+                onClick={() => setRetryKey((k) => k + 1)}
+                className="flex-shrink-0 rounded border border-amber-700/50 px-2 py-0.5 text-amber-200 hover:bg-amber-900/30"
+              >
+                Retry
+              </button>
             </div>
           ) : data ? (
             <>
+              {data.stale && (
+                <p className="text-[11px] text-amber-400/80">
+                  Live data is temporarily unavailable — showing figures from{' '}
+                  {new Date(data.fetchedAt).toLocaleString()}.
+                </p>
+              )}
               {/* Valuation */}
               <div className="rounded-lg border border-[#2a2d3e] bg-[#1a1d2e] p-4">
                 <p className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">Valuation</p>
