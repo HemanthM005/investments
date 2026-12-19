@@ -1,6 +1,10 @@
 import { NextResponse } from 'next/server';
+import { fetchCoinGecko, fetchGeminiFundamentals, fetchGroqFundamentals } from '@/lib/fundamentalsFallback';
 
-const CACHE_TTL = 5 * 60 * 1000; // 5 min
+const CACHE_TTL = 15 * 60 * 1000;          // serve from cache without refetching
+const AI_CACHE_TTL = 6 * 60 * 60 * 1000;   // AI backups are slower/costlier — keep them longer
+const STALE_TTL = 24 * 60 * 60 * 1000;     // if Yahoo fails, older data is better than nothing
+const RATE_LIMIT_COOLDOWN = 2 * 60 * 1000; // after a 429, stop calling Yahoo for a while
 
 export interface StockFundamentals {
   ticker: string;
@@ -40,10 +44,19 @@ export interface StockFundamentals {
   // Meta
   fetchedAt: number;
   cached: boolean;
+  stale?: boolean;  // true when served from old cache because the live fetch failed
   source: string;   // which APIs provided data
 }
 
 const cache = new Map<string, { data: StockFundamentals; fetchedAt: number }>();
+const inFlight = new Map<string, Promise<Response>>();
+let rateLimitedUntil = 0;
+
+class RateLimitError extends Error {
+  constructor() { super('Yahoo Finance is rate-limiting requests (429). Try again in a few minutes.'); }
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function num(obj: unknown): number | null {
   if (obj === null || obj === undefined) return null;
@@ -103,33 +116,34 @@ async function getYahooCrumb(): Promise<{ crumb: string; cookie: string } | null
 
 // ── 1. Yahoo Finance quoteSummary (primary — no key needed) ──────────────────
 async function fetchYahoo(ticker: string): Promise<Partial<StockFundamentals>> {
-  const auth = await getYahooCrumb();
+  if (Date.now() < rateLimitedUntil) throw new RateLimitError();
+
   const modules = 'price,summaryDetail,defaultKeyStatistics,financialData';
-  const baseUrl = `https://query2.finance.yahoo.com/v10/finance/quoteSummary/${encodeURIComponent(ticker)}?modules=${modules}`;
-  const url = auth ? `${baseUrl}&crumb=${encodeURIComponent(auth.crumb)}` : baseUrl;
-  const res = await fetch(url, {
-    headers: {
-      Accept: 'application/json',
-      'User-Agent': UA,
-      ...(auth ? { Cookie: auth.cookie } : {}),
-    },
-    cache: 'no-store',
-  });
-  if (res.status === 401 || res.status === 403) {
-    // Invalidate crumb and retry once
-    crumbCache = null;
-    const retryAuth = await getYahooCrumb();
-    if (retryAuth) {
-      const retryRes = await fetch(`${baseUrl}&crumb=${encodeURIComponent(retryAuth.crumb)}`, {
-        headers: { Accept: 'application/json', 'User-Agent': UA, Cookie: retryAuth.cookie },
-        cache: 'no-store',
-      });
-      if (retryRes.ok) return parseYahooResponse(await retryRes.json());
-    }
-    throw new Error(`Yahoo Finance ${res.status}`);
+  const path = `/v10/finance/quoteSummary/${encodeURIComponent(ticker)}?modules=${modules}`;
+  // query2 first, then query1 — they are separate hosts with separate throttling.
+  const hosts = ['https://query2.finance.yahoo.com', 'https://query1.finance.yahoo.com'];
+
+  let lastStatus = 0;
+  for (let attempt = 0; attempt < hosts.length; attempt++) {
+    if (attempt > 0) await sleep(1200);
+    const auth = await getYahooCrumb();
+    const url = `${hosts[attempt]}${path}${auth ? `&crumb=${encodeURIComponent(auth.crumb)}` : ''}`;
+    const res = await fetch(url, {
+      headers: { Accept: 'application/json', 'User-Agent': UA, ...(auth ? { Cookie: auth.cookie } : {}) },
+      cache: 'no-store',
+    });
+    if (res.ok) return parseYahooResponse(await res.json());
+    lastStatus = res.status;
+    if (res.status === 401 || res.status === 403) { crumbCache = null; continue; } // stale crumb
+    if (res.status === 429) continue;
+    break; // 404 etc. — retrying won't help
   }
-  if (!res.ok) throw new Error(`Yahoo Finance ${res.status}`);
-  return parseYahooResponse(await res.json());
+
+  if (lastStatus === 429) {
+    rateLimitedUntil = Date.now() + RATE_LIMIT_COOLDOWN;
+    throw new RateLimitError();
+  }
+  throw new Error(`Yahoo Finance ${lastStatus}`);
 }
 
 function parseYahooResponse(json: unknown): Partial<StockFundamentals> {
@@ -216,38 +230,87 @@ async function fetchAlphaVantage(ticker: string): Promise<Partial<StockFundament
   };
 }
 
-// GET /api/stock-analysis?ticker=HAL.NS
+// GET /api/stock-analysis?ticker=HAL.NS[&assetType=Stock|ETF|Crypto][&name=Hindustan Aeronautics]
+//
+// Source order:
+//   Crypto  → CoinGecko (tickers are CoinGecko IDs, which Yahoo doesn't know)
+//   Stocks  → Yahoo (+ Alpha Vantage if keyed) → Gemini web search → Groq web search → stale cache
 export async function GET(req: Request) {
   const { searchParams } = new URL(req.url);
   const ticker = searchParams.get('ticker')?.trim().toUpperCase();
+  const isCrypto = searchParams.get('assetType') === 'Crypto';
+  const name = searchParams.get('name')?.trim() || undefined;
 
   if (!ticker) return NextResponse.json({ error: 'ticker is required' }, { status: 400 });
 
   const hit = cache.get(ticker);
-  if (hit && Date.now() - hit.fetchedAt < CACHE_TTL) {
+  const ttl = /gemini|groq/.test(hit?.data.source ?? '') ? AI_CACHE_TTL : CACHE_TTL;
+  if (hit && Date.now() - hit.fetchedAt < ttl) {
     return NextResponse.json({ ...hit.data, cached: true });
   }
 
+  // Collapse concurrent requests for the same ticker into one upstream call.
+  let pending = inFlight.get(ticker);
+  if (!pending) {
+    pending = load(ticker, isCrypto, name).finally(() => inFlight.delete(ticker));
+    inFlight.set(ticker, pending);
+  }
+  return (await pending).clone();
+}
+
+async function load(ticker: string, isCrypto: boolean, name?: string): Promise<Response> {
+  const hit = cache.get(ticker);
+  const staleOr = (error: string, status: number) =>
+    hit && Date.now() - hit.fetchedAt < STALE_TTL
+      ? NextResponse.json({ ...hit.data, cached: true, stale: true })
+      : NextResponse.json({ error }, { status });
+
   try {
-    // Run Yahoo + Alpha Vantage in parallel; either failure is non-fatal
-    let yahooErr: string | null = null;
-    const [yahoo, alpha] = await Promise.all([
-      fetchYahoo(ticker).catch((e) => { yahooErr = String(e); return {} as Partial<StockFundamentals>; }),
-      fetchAlphaVantage(ticker).catch(() => ({})),
-    ]);
+    const errors: string[] = [];
+    const note = (label: string) => (e: unknown) => {
+      errors.push(`${label}: ${e instanceof Error ? e.message : String(e)}`);
+      return {} as Partial<StockFundamentals>;
+    };
+
+    let yahoo: Partial<StockFundamentals> = {};
+    let alpha: Partial<StockFundamentals> = {};
+    let backup: Partial<StockFundamentals> = {};
+    let backupName = '';
+
+    if (isCrypto) {
+      backup = await fetchCoinGecko(ticker).catch(note('CoinGecko'));
+      backupName = 'coingecko';
+    } else {
+      // Yahoo + Alpha Vantage in parallel; either failure is non-fatal
+      [yahoo, alpha] = await Promise.all([
+        fetchYahoo(ticker).catch(note('Yahoo')),
+        fetchAlphaVantage(ticker).catch(() => ({})),
+      ]);
+      // Yahoo down / rate-limited → fall back to Gemini web search
+      if (Object.keys(yahoo).length === 0) {
+        backup = await fetchGeminiFundamentals(ticker, name).catch(note('Gemini backup'));
+        backupName = 'gemini (web search)';
+        if (Object.keys(backup).length === 0) {
+          backup = await fetchGroqFundamentals(ticker, name).catch(note('Groq backup'));
+          backupName = 'groq (web search)';
+        }
+      }
+    }
 
     const sources: string[] = [];
     if (Object.keys(yahoo).length > 0) sources.push('yahoo');
+    if (Object.keys(backup).length > 0) sources.push(backupName);
     if (Object.keys(alpha).length > 0) sources.push('alphavantage');
 
     if (sources.length === 0) {
-      return NextResponse.json({ error: yahooErr ?? 'No fundamentals available' }, { status: 502 });
+      const msg = errors.join(' · ') || 'No fundamentals available';
+      return staleOr(msg, msg.includes('429') ? 429 : 502);
     }
 
-    // Merge: Alpha Vantage fills gaps that Yahoo left null
-    const merged = { ...yahoo };
+    // Merge: primary (Yahoo or backup) first; Alpha Vantage fills remaining nulls
+    const merged: Partial<StockFundamentals> = { ...backup, ...yahoo };
     for (const [k, v] of Object.entries(alpha)) {
-      if (v !== null && v !== undefined && merged[k as keyof typeof merged] === null) {
+      if (v !== null && v !== undefined && merged[k as keyof typeof merged] == null) {
         (merged as Record<string, unknown>)[k] = v;
       }
     }
@@ -287,6 +350,6 @@ export async function GET(req: Request) {
     cache.set(ticker, { data, fetchedAt: Date.now() });
     return NextResponse.json(data);
   } catch (err) {
-    return NextResponse.json({ error: String(err) }, { status: 502 });
+    return staleOr(err instanceof Error ? err.message : String(err), 502);
   }
 }

@@ -14,9 +14,13 @@ import type {
 } from '../types';
 
 function getClient(): GoogleGenAI {
-  const apiKey = process.env.GOOGLE_API_KEY ?? process.env.GEMINI_API_KEY;
+  // `||` (not `??`) so an empty GOOGLE_API_KEY still falls back to GEMINI_API_KEY.
+  const apiKey = (process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) {
-    throw new Error('GOOGLE_API_KEY is not set. Add it to .env.local to enable Gemini.');
+    throw new Error(
+      'GOOGLE_API_KEY is not set. Add it to .env.local for local dev, or to the Vercel project ' +
+        '(Settings → Environment Variables) for the deployed app, then restart / redeploy.',
+    );
   }
   return new GoogleGenAI({ apiKey });
 }
